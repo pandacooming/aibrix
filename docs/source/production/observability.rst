@@ -66,7 +66,9 @@ To activate metric collection for each component:
    :language: yaml
 
 5. **Phase 0 Performance Telemetry (opt-in)**
-   - Set ``AIBRIX_PERF_COLLECTOR_ENABLED=true`` on ``gateway-plugins`` and scrape its ``/metrics`` endpoint via ``service_monitor_gateway_plugin.yaml``. Optionally apply ``observability/monitor/prometheus_rules_phase0.yaml`` for multi-resolution ``1m``/``5m``/``1h``/``1d`` Prometheus recording rules.
+   - Use a ``gateway-plugins`` image built from the same revision as the dashboard. AIBrix v0.8.0 predates the Phase 0 collector.
+   - Set ``AIBRIX_PERF_COLLECTOR_ENABLED=true`` on ``gateway-plugins`` and scrape its ``/metrics`` endpoint via ``service_monitor_gateway_plugin.yaml``. Optionally use server-side apply to install ``observability/monitor/prometheus_rules_phase0.yaml`` for multi-resolution ``1m``/``5m``/``1h``/``1d`` Prometheus recording rules.
+   - See the `Phase 0 dashboard and retention configuration <https://github.com/vllm-project/aibrix/blob/main/observability/grafana/README.md#phase-0-performance-baseline-dashboard>`_ for request-size distributions, GPU efficiency, split prefill/decode measurements, and historical retention examples.
 
 .. literalinclude:: ../../../observability/monitor/service_monitor_gateway_plugin.yaml
    :language: yaml

@@ -121,6 +121,8 @@ func NewPerformanceCollector(cfg Config, c cache.Cache) *PerformanceCollector {
 		if err != nil {
 			klog.ErrorS(err, "failed to open performance telemetry sink; continuing with Prometheus metrics only", "path", cfg.SinkPath)
 		} else if asyncSink != nil {
+			m.droppedRecords.WithLabelValues(dropReasonBufferFull).Add(0)
+			m.droppedRecords.WithLabelValues(dropReasonWriteError).Add(0)
 			pc.sink = asyncSink
 			pc.ownedSink = asyncSink
 		}
@@ -370,6 +372,7 @@ func (c *PerformanceCollector) buildObservation(in CompletionInput, completionTi
 		obs.DispatchOrigin = in.DispatchTime
 		return obs
 	}
+	obs.DisaggregatedPrefill = !ctx.PrefillStartTime.IsZero()
 
 	targetPod := c.populateRoutingFields(&obs, ctx, in.Model, in.DispatchTime, completionTime)
 	isGen := IsGenerativeLanguagePath(obs.Endpoint)
@@ -497,8 +500,7 @@ func populateEngineNativeFields(obs *perfObservation, eng *EngineNativeMetrics, 
 	if eng == nil {
 		return
 	}
-	isDisaggregatedPrefill := ctx != nil && !ctx.PrefillStartTime.IsZero()
-	if !isDisaggregatedPrefill {
+	if !obs.DisaggregatedPrefill {
 		if eng.HasQueueTimeMs && eng.QueueTimeMs >= 0 {
 			obs.EngineQueueWaitMs = NewOptionalFloat64(eng.QueueTimeMs)
 		}
@@ -513,12 +515,14 @@ func populateEngineNativeFields(obs *perfObservation, eng *EngineNativeMetrics, 
 	if eng.HasGenerationTimeMs && eng.GenerationTimeMs >= 0 {
 		obs.EngineNativeGenerationMs = NewOptionalFloat64(eng.GenerationTimeMs)
 	}
-	if eng.HasMeanITLMs {
-		if eng.MeanITLMs >= 0 {
-			obs.EngineNativeTPOTMs = NewOptionalFloat64(eng.MeanITLMs)
+	if obs.nativeTPOTEligible() {
+		if eng.HasMeanITLMs {
+			if eng.MeanITLMs >= 0 {
+				obs.EngineNativeTPOTMs = NewOptionalFloat64(eng.MeanITLMs)
+			}
+		} else if obs.EngineNativeGenerationMs.Valid && obs.OutputTokens.Valid && (ctx == nil || !ctx.MultiCandidate) {
+			obs.EngineNativeTPOTMs = NewOptionalFloat64(obs.EngineNativeGenerationMs.Value / float64(obs.OutputTokens.Value-1))
 		}
-	} else if obs.EngineNativeGenerationMs.Valid && obs.OutputTokens.Valid && obs.OutputTokens.Value >= 2 && (ctx == nil || !ctx.MultiCandidate) {
-		obs.EngineNativeTPOTMs = NewOptionalFloat64(obs.EngineNativeGenerationMs.Value / float64(obs.OutputTokens.Value-1))
 	}
 	if obs.EngineQueueWaitMs.Valid && obs.PrefillTimeMs.Valid && obs.EngineNativeGenerationMs.Valid {
 		obs.EngineE2EMs = NewOptionalFloat64(obs.EngineQueueWaitMs.Value + obs.PrefillTimeMs.Value + obs.EngineNativeGenerationMs.Value)
@@ -632,7 +636,11 @@ func (c *PerformanceCollector) observeMetrics(obs perfObservation) {
 	m := c.metrics
 	model, lora, sc, gpu, eng, mode := obs.Model, obs.LoraAdapter, obs.ServingConfig, obs.GPUType, obs.Engine, obs.DeploymentMode
 
-	m.requestsCompleted.WithLabelValues(model, lora, sc, gpu, eng, mode, string(obs.CompletionStatus)).Inc()
+	routeState := routeStateUnrouted
+	if obs.PodKey != "" {
+		routeState = routeStateRouted
+	}
+	m.requestsCompleted.WithLabelValues(model, lora, sc, gpu, eng, mode, string(obs.CompletionStatus), routeState).Inc()
 
 	if obs.CompletionStatus == CompletionSuccess && obs.GatewayE2EMs.Valid {
 		m.gatewayE2EMs.WithLabelValues(model, sc, gpu, eng, mode).Observe(obs.GatewayE2EMs.Value)
@@ -643,9 +651,17 @@ func (c *PerformanceCollector) observeMetrics(obs perfObservation) {
 
 	if obs.InputTokens.Valid {
 		m.tokensTotal.WithLabelValues(model, lora, sc, gpu, eng, mode, "input").Add(float64(obs.InputTokens.Value))
+		m.tokenUsage.WithLabelValues(model, sc, gpu, eng, mode, "input").Observe(float64(obs.InputTokens.Value))
 	}
 	if obs.OutputTokens.Valid {
 		m.tokensTotal.WithLabelValues(model, lora, sc, gpu, eng, mode, "output").Add(float64(obs.OutputTokens.Value))
+		m.tokenUsage.WithLabelValues(model, sc, gpu, eng, mode, "output").Observe(float64(obs.OutputTokens.Value))
+		if obs.CompletionStatus == CompletionSuccess {
+			routed := m.routedOutputTokens.WithLabelValues(model, sc, gpu, eng, mode)
+			if routeState == routeStateRouted {
+				routed.Add(float64(obs.OutputTokens.Value))
+			}
+		}
 	}
 	if obs.CachedTokens.Valid && obs.ComputedInputTokens.Valid && obs.InputTokens.Valid {
 		m.tokensTotal.WithLabelValues(model, lora, sc, gpu, eng, mode, "cached_input").Add(float64(obs.CachedTokens.Value))
@@ -687,6 +703,9 @@ func (c *PerformanceCollector) observeGenerativeMetrics(obs perfObservation) {
 	if obs.GatewayObservedTPOTMs.Valid && (!obs.EngineNativeTPOTMs.Valid || c.pairedValidationMode) {
 		m.tpotMs.WithLabelValues(model, sc, gpu, eng, mode, sourceGatewayObserved).Observe(obs.GatewayObservedTPOTMs.Value)
 		c.observeConcurrencyTPOT(obs, sourceGatewayObserved, obs.GatewayObservedTPOTMs.Value)
+	}
+	if c.pairedValidationMode && obs.GatewayObservedTPOTMs.Valid && obs.EngineNativeTPOTMs.Valid && obs.EngineNativeTPOTMs.Value > 0 {
+		m.pairedTPOT.observe([5]string{model, sc, gpu, eng, mode}, obs.GatewayObservedTPOTMs.Value, obs.EngineNativeTPOTMs.Value)
 	}
 }
 
@@ -744,6 +763,34 @@ func (c *PerformanceCollector) observeFieldObservations(obs perfObservation) {
 	} else {
 		m.fieldObservation.WithLabelValues(model, "engine_metrics", sourceEngineNative, "missing").Inc()
 	}
+
+	nativeFields := []struct {
+		name     string
+		observed bool
+		eligible bool
+	}{
+		{"ttft", obs.EngineNativeTTFTMs.Valid, !obs.DisaggregatedPrefill},
+		{"engine_queue_wait", obs.EngineQueueWaitMs.Valid, !obs.DisaggregatedPrefill},
+		{"prefill", obs.PrefillTimeMs.Valid, !obs.DisaggregatedPrefill},
+		{"generation", obs.EngineNativeGenerationMs.Valid, true},
+		{"tpot", obs.EngineNativeTPOTMs.Valid, obs.nativeTPOTEligible()},
+	}
+	for _, field := range nativeFields {
+		status := "missing"
+		switch {
+		case field.observed:
+			status = "observed"
+		case !field.eligible:
+			status = "ineligible"
+		}
+		m.fieldObservation.WithLabelValues(model, field.name, sourceEngineNative, status).Inc()
+	}
+}
+
+// A direct engine-reported mean ITL is eligible for multi-candidate requests;
+// only the derived generation-duration fallback requires a single candidate.
+func (obs perfObservation) nativeTPOTEligible() bool {
+	return !obs.OutputTokens.Valid || obs.OutputTokens.Value > 1
 }
 
 func (obs perfObservation) hasEngineNative() bool {

@@ -44,6 +44,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -1094,6 +1095,9 @@ func TestReadyReplicasCollector_DerivedServingConfigNodeGPUTypeRolesQuarantineAn
 				Name:    "vllm",
 				Command: []string{"vllm", "serve", "llama-8b"},
 				Args:    []string{"-tp", "2", "--quantization", "awq"},
+				Resources: v1.ResourceRequirements{Limits: v1.ResourceList{
+					utils.NVIDIAGPUResourceName: resource.MustParse("2"),
+				}},
 			},
 		}
 		return p
@@ -1101,7 +1105,7 @@ func TestReadyReplicasCollector_DerivedServingConfigNodeGPUTypeRolesQuarantineAn
 	store.addPod(makeVLLMPod("llama-0", "10.0.0.1", true, nil))
 	store.addPod(makeVLLMPod("llama-1", "10.0.0.2", true, nil))
 	store.addPod(makeVLLMPod("llama-q", "10.0.0.3", true, nil))
-	store.addPod(makeVLLMPod("llama-nr", "10.0.0.4", false, nil))
+	store.addPod(makeVLLMPod("llama-nr", "10.0.0.4", false, map[string]string{podGroupIndex: "0"}))
 	// Multi-node worker (pod-group-index=1) has no HTTP server and must not be counted.
 	store.addPod(makeVLLMPod("llama-worker", "10.0.0.5", true, map[string]string{podGroupIndex: "1"}))
 
@@ -1178,7 +1182,39 @@ aibrix_gateway_ready_replicas{deployment_mode="decode",engine="sglang",gpu_type=
 aibrix_gateway_ready_replicas{deployment_mode="encode",engine="sglang",gpu_type="nvidia-l4",model="qwen-pd",serving_config="qwen-ss"} 1
 aibrix_gateway_ready_replicas{deployment_mode="prefill",engine="sglang",gpu_type="nvidia-l4",model="qwen-pd",serving_config="qwen-ss"} 1
 `
-	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expected)))
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expected), "aibrix_gateway_ready_replicas"))
+	backends, err := registry.Gather()
+	require.NoError(t, err)
+	readyByPod := make(map[string]float64)
+	gpusByPod := make(map[string]float64)
+	for _, family := range backends {
+		var values map[string]float64
+		switch family.GetName() {
+		case "aibrix_gateway_backend_ready":
+			values = readyByPod
+		case "aibrix_gateway_backend_gpu_devices":
+			values = gpusByPod
+		default:
+			continue
+		}
+		for _, metric := range family.Metric {
+			for _, label := range metric.Label {
+				if label.GetName() == "backend_pod" {
+					values[label.GetValue()] = metric.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	require.Contains(t, readyByPod, "llama-q")
+	require.Zero(t, readyByPod["llama-q"])
+	require.Contains(t, readyByPod, "down-0")
+	require.Zero(t, readyByPod["down-0"])
+	require.Equal(t, 2.0, readyByPod["llama-0"]+readyByPod["llama-1"])
+	require.Equal(t, 2.0, gpusByPod["llama-0"])
+	require.Equal(t, 2.0, gpusByPod["llama-q"])
+	require.NotContains(t, gpusByPod, "llama-worker")
+	require.NotContains(t, gpusByPod, "llama-nr")
+	require.NotContains(t, gpusByPod, "down-0")
 
 	require.Equal(t, TelemetryDeploymentModeAggregated, PodRequestDeploymentMode(makeReadyReplicasPod("agg-0", "m", "10.0.0.1", true, nil)))
 	require.Equal(t, TelemetryDeploymentModeDisaggregated, PodRequestDeploymentMode(makeReadyReplicasPod("pd-0", "m", "10.0.0.2", true, map[string]string{
@@ -1188,6 +1224,72 @@ aibrix_gateway_ready_replicas{deployment_mode="prefill",engine="sglang",gpu_type
 	require.Equal(t, TelemetryDeploymentModeDisaggregated, PodRequestDeploymentMode(makeReadyReplicasPod("epd-0", "m", "10.0.0.3", true, map[string]string{
 		"role-name": "encode",
 	})))
+}
+
+func TestReadyReplicasCollector_PhysicalGPUAllocation(t *testing.T) {
+	store := NewForTest()
+	stop := make(chan struct{})
+	defer close(stop)
+	node := func(name string, labels map[string]string) *v1.Node {
+		return &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
+	}
+	store.nodeGPUTypes = newNodeGPUTypeResolver(fake.NewSimpleClientset(
+		node("exclusive", map[string]string{"nvidia.com/gpu.product": "NVIDIA-L4"}),
+		node("shared-product", map[string]string{"nvidia.com/gpu.product": "NVIDIA-L4-SHARED"}),
+		node("shared-slots", map[string]string{"nvidia.com/gpu.product": "NVIDIA-L4", "nvidia.com/gpu.replicas": "4"}),
+		node("mps", map[string]string{"nvidia.com/gpu.sharing-strategy": "mps"}),
+		node("mig", map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100", "nvidia.com/mig.strategy": "single"}),
+	), stop)
+	for i, tc := range []struct {
+		name, node string
+		labels     map[string]string
+	}{
+		{"single", "exclusive", nil},
+		{"ray-head", "exclusive", map[string]string{nodeType: "head"}},
+		{"storm-leader", "exclusive", map[string]string{podGroupIndex: "0"}},
+		{"shared-product", "shared-product", nil},
+		{"shared-slots", "shared-slots", nil},
+		{"mps", "mps", nil},
+		{"mig", "mig", nil},
+		{"uninspected", "unknown", nil},
+	} {
+		pod := makeReadyReplicasPod(tc.name, "model", fmt.Sprintf("10.0.0.%d", i+1), true, tc.labels)
+		pod.Spec.NodeName = tc.node
+		pod.Spec.Containers = []v1.Container{{
+			Name: "engine",
+			Resources: v1.ResourceRequirements{Limits: v1.ResourceList{
+				utils.NVIDIAGPUResourceName: resource.MustParse("1"),
+			}},
+		}}
+		store.addPod(pod)
+	}
+	require.Eventually(t, func() bool {
+		for _, name := range []string{"exclusive", "shared-product", "shared-slots", "mps", "mig"} {
+			if !store.nodeGPUTypes.lookup(name).inspected {
+				return false
+			}
+		}
+		return true
+	}, 2*time.Second, 10*time.Millisecond)
+
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(newReadyReplicasCollector(store))
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		switch family.GetName() {
+		case "aibrix_gateway_backend_ready":
+			require.Len(t, family.Metric, 8)
+		case "aibrix_gateway_backend_gpu_devices":
+			require.Len(t, family.Metric, 1)
+			for _, label := range family.Metric[0].Label {
+				if label.GetName() == "backend_pod" {
+					require.Equal(t, "single", label.GetValue())
+				}
+			}
+			require.Equal(t, 1.0, family.Metric[0].GetGauge().GetValue())
+		}
+	}
 }
 
 func TestReadyReplicasCollector_ModelClaimRealScrapeAndEngineResolution(t *testing.T) {
@@ -1298,7 +1400,7 @@ aibrix_gateway_ready_replicas{deployment_mode="aggregated",engine="sglang",gpu_t
 aibrix_gateway_ready_replicas{deployment_mode="aggregated",engine="unknown",gpu_type="nvidia-h100",model="unwatched-empty",serving_config="unattributed"} 1
 aibrix_gateway_ready_replicas{deployment_mode="aggregated",engine="vllm",gpu_type="nvidia-h100",model="claimed-vllm",serving_config="tp2-fp8"} 1
 `
-	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expected)))
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expected), "aibrix_gateway_ready_replicas"))
 
 	// Mixed-engine warm pool pod carrying pod-level model.aibrix.ai/engine=vllm while
 	// serving an SGLang ModelClaim binding must resolve engine="sglang" and "tp4"
@@ -1413,6 +1515,17 @@ func TestNodeGPUTypeResolver_TransientErrorBackoffAndRecovery(t *testing.T) {
 		return resolver.Lookup("node-flaky") == "nvidia-h200"
 	}, 2*time.Second, 10*time.Millisecond)
 	require.Equal(t, int32(2), getCalls.Load())
+}
+
+func TestReadyReplicasCollector_ReportsCapacityWithNoBackends(t *testing.T) {
+	registry := prometheus.NewPedanticRegistry()
+	registry.MustRegister(newReadyReplicasCollector(NewForTest()))
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	require.Equal(t, "aibrix_gateway_capacity_reporting", families[0].GetName())
+	require.Len(t, families[0].Metric, 1)
+	require.Equal(t, 1.0, families[0].Metric[0].GetGauge().GetValue())
 }
 
 func TestReadyReplicasCollector_InitUnregisterAndConcurrentBaseModelRace(t *testing.T) {

@@ -115,7 +115,10 @@ func exportedPhase0Metrics(t *testing.T) map[string]map[string]struct{} {
 	}
 
 	allowed := map[string]map[string]struct{}{
-		"aibrix_gateway_ready_replicas": toSet(l5Labels),
+		"aibrix_gateway_ready_replicas":      toSet(l5Labels),
+		"aibrix_gateway_backend_ready":       toSet(append(append([]string{}, l5Labels...), "backend_namespace", "backend_pod", "backend_uid")),
+		"aibrix_gateway_backend_gpu_devices": toSet(append(append([]string{}, l5Labels...), "backend_namespace", "backend_pod", "backend_uid")),
+		"aibrix_gateway_capacity_reporting":  toSet(nil),
 	}
 	nameRe := regexp.MustCompile(`fqName: "([^"]+)"`)
 	varLabelsRe := regexp.MustCompile(`variableLabels: \{([^}]*)\}`)
@@ -138,9 +141,16 @@ func exportedPhase0Metrics(t *testing.T) map[string]map[string]struct{} {
 				}
 			}
 			allowed[fq] = toSet(labels)
-			if _, isHist := col.(*prometheus.HistogramVec); isHist {
+			_, isHist := col.(*prometheus.HistogramVec)
+			_, isTail := col.(*tailHistogramVec)
+			if isHist || isTail {
 				bucketLabels := append(append([]string{}, labels...), "le")
 				allowed[fq+"_bucket"] = toSet(bucketLabels)
+				allowed[fq+"_sum"] = toSet(labels)
+				allowed[fq+"_count"] = toSet(labels)
+			}
+			_, isSummary := col.(*prometheus.SummaryVec)
+			if isSummary || fq == "aibrix_perf_paired_tpot_relative_error" {
 				allowed[fq+"_sum"] = toSet(labels)
 				allowed[fq+"_count"] = toSet(labels)
 			}
@@ -187,21 +197,30 @@ func assertBalancedDelimiters(t *testing.T, contextName, expr string) {
 }
 
 var (
-	rawMetricSelectorRe = regexp.MustCompile(`\b(aibrix_perf_[a-z0-9_]+|aibrix_gateway_[a-z0-9_]+)(?:\s*\{([^}]*)\})?`)
-	selectorLabelKeyRe  = regexp.MustCompile(`([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:=|!=|=~|!~)`)
-	maxByReplicasRe     = regexp.MustCompile(`max\s+by\s*\(([^)]+)\)\s*\(\s*aibrix_gateway_ready_replicas\b`)
-	histQuantileByRe    = regexp.MustCompile(`histogram_quantile\s*\([^,]+,\s*sum\s+by\s*\(([^)]+)\)`)
+	promQLString         = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+	rawMetricSelectorRe  = regexp.MustCompile(`\b(aibrix_perf_[a-z0-9_]+|aibrix_gateway_[a-z0-9_]+)(?:\s*\{([^}]*)\})?`)
+	selectorLabelKeyRe   = regexp.MustCompile(`([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:=|!=|=~|!~)`)
+	capacityProjectionRe = regexp.MustCompile(`\b(max|group)\s+by\s*\(([^)]+)\)\s*\(\s*(?:\(\s*)?(count_over_time\s*\(\s*)?(aibrix_gateway_ready_replicas|aibrix_gateway_backend_ready)\b`)
+	capacityTimestampRe  = regexp.MustCompile(`timestamp\(\s*aibrix_gateway_backend_ready\b`)
+	histQuantileByRe     = regexp.MustCompile(`histogram_quantile\s*\([^,]+,\s*sum\s+by\s*\(([^)]+)\)`)
+	histogramBucketRule  = regexp.MustCompile(`^aibrix:perf_[a-z0-9_]+_bucket:(?:legacy_|extended_)?rate(?:1m|5m|1h|1d)$`)
+	bucketAggregationBy  = regexp.MustCompile(`\b(?:sum|max)\s+by\s*\(([^)]+)\)`)
 )
 
 func assertMetricSelectorsValid(t *testing.T, contextName, expr string, exported map[string]map[string]struct{}) {
 	t.Helper()
-	for _, match := range rawMetricSelectorRe.FindAllStringSubmatch(expr, -1) {
+	unquoted := promQLString.ReplaceAllString(expr, `""`)
+	for _, match := range rawMetricSelectorRe.FindAllStringSubmatch(unquoted, -1) {
 		metric := match[1]
 		validLabels, ok := exported[metric]
 		require.True(t, ok, "%s references unknown Phase 0 metric %q", contextName, metric)
 		if sel := strings.TrimSpace(match[2]); sel != "" {
 			for _, lm := range selectorLabelKeyRe.FindAllStringSubmatch(sel, -1) {
 				labelKey := lm[1]
+				switch labelKey {
+				case "cluster", "region", "vdc", "instance", "job", "__name__", "service", "endpoint", "aibrix_phase0_scrape", "prometheus", "prometheus_replica", "__replica__", "__tenant_id__":
+					continue // Prometheus supplies these labels outside the collector.
+				}
 				_, ok := validLabels[labelKey]
 				require.True(t, ok, "%s uses unknown label %q on metric %q", contextName, labelKey, metric)
 			}
@@ -209,29 +228,59 @@ func assertMetricSelectorsValid(t *testing.T, contextName, expr string, exported
 	}
 }
 
-// assertReadyReplicasDedup verifies every occurrence of aibrix_gateway_ready_replicas
-// is deduplicated across gateway replicas via max by (...) retaining all 5 L5 labels
-// (never bare sum or partial max by that would collapse distinct GPU/engine pools).
+// assertReadyReplicasDedup checks the union by backend and the legacy fallback.
 func assertReadyReplicasDedup(t *testing.T, contextName, expr string) {
 	t.Helper()
-	totalRefs := strings.Count(expr, "aibrix_gateway_ready_replicas")
-	if totalRefs == 0 {
+	// Freshness/election timestamps preserve scrape labels for observation
+	// selection. Count the gauge projections separately from those lookups.
+	backendRefs := strings.Count(expr, "aibrix_gateway_backend_ready") - len(capacityTimestampRe.FindAllString(expr, -1))
+	hasLegacyFallback := strings.Contains(expr, `"capacity_source", "legacy"`)
+	if backendRefs == 0 && !hasLegacyFallback {
+		// The reporting and scrape-selection queries use presence or sample
+		// counts from the legacy gauge. They do not aggregate backend counts.
 		return
 	}
-	matches := maxByReplicasRe.FindAllStringSubmatch(expr, -1)
-	require.Equal(t, totalRefs, len(matches),
-		"%s must wrap every aibrix_gateway_ready_replicas reference in max by (model, serving_config, gpu_type, engine, deployment_mode)", contextName)
+	matches := capacityProjectionRe.FindAllStringSubmatch(expr, -1)
+	var backends, legacy int
 	for _, m := range matches {
+		metric := m[4]
+		if metric == "aibrix_gateway_backend_ready" {
+			backends++
+		}
+		if m[3] != "" && m[1] == "max" {
+			// Scrape election counts samples to choose a target stream.
+			continue
+		}
 		got := make(map[string]struct{})
-		for _, part := range strings.Split(m[1], ",") {
+		for _, part := range strings.Split(m[2], ",") {
 			if l := strings.TrimSpace(part); l != "" {
 				got[l] = struct{}{}
 			}
 		}
-		for _, want := range l5Labels {
-			_, ok := got[want]
-			require.True(t, ok, "%s: max by (%s) on aibrix_gateway_ready_replicas must preserve label %q", contextName, m[1], want)
+		expected := append([]string{"cluster", "region", "vdc"}, l5Labels...)
+		_, hasSource := got["prometheus"]
+		_, hasPod := got["backend_uid"]
+		sourcePresence := m[1] == "group" && hasSource && !hasPod
+		if metric == "aibrix_gateway_backend_ready" {
+			if !sourcePresence {
+				expected = append(expected, "backend_namespace", "backend_pod", "backend_uid")
+			}
+		} else if !sourcePresence {
+			require.Equal(t, "max", m[1], "%s must preserve the legacy gauge's numeric count", contextName)
+			legacy++
 		}
+		if sourcePresence {
+			// Source coverage is a presence check, not a sum of backend counts.
+			expected = append(expected, "prometheus")
+		}
+		for _, want := range expected {
+			_, ok := got[want]
+			require.True(t, ok, "%s: %s by (%s) on %s must preserve label %q", contextName, m[1], m[2], metric, want)
+		}
+	}
+	require.Equal(t, backendRefs, backends, "%s must project backend readiness with Pod identity or explicit source coverage", contextName)
+	if hasLegacyFallback {
+		require.Positive(t, legacy, "%s must aggregate the legacy capacity by serving pool", contextName)
 	}
 }
 
@@ -249,13 +298,66 @@ func assertHistogramQuantilesKeepLe(t *testing.T, contextName, expr string) {
 	}
 }
 
+// The quantile can consume a named recording rule instead of an inline sum.
+// Check each upstream bucket projection, including the per-target deduplication.
+func assertHistogramBucketRuleKeepsLe(t *testing.T, name, expr string) {
+	t.Helper()
+	canonical := strings.HasPrefix(name, "aibrix:gateway_counter_") || strings.HasPrefix(name, "aibrix:engine_counter_")
+	if !histogramBucketRule.MatchString(name) && !(canonical && strings.HasSuffix(name, "_bucket")) {
+		return
+	}
+	aggregations := bucketAggregationBy.FindAllStringSubmatchIndex(expr, -1)
+	require.NotEmpty(t, aggregations, "%s must aggregate classic histogram buckets", name)
+	for i, group := range aggregations {
+		end := len(expr)
+		if i+1 < len(aggregations) {
+			end = aggregations[i+1][0]
+		}
+		// The output must carry le, as must projections of the bucket
+		// rates. Source election and metadata joins aggregate other labels.
+		if i > 0 && !strings.Contains(expr[group[1]:end], "rate(") {
+			continue
+		}
+		labels := expr[group[2]:group[3]]
+		found := false
+		for _, label := range strings.Split(labels, ",") {
+			found = found || strings.TrimSpace(label) == "le"
+		}
+		require.True(t, found, "%s: upstream bucket aggregation (%s) dropped le", name, labels)
+	}
+}
+
 func TestPhase0ObservabilityContracts(t *testing.T) {
 	repoRoot, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
 	require.NoError(t, err)
 
+	t.Run("ServiceMonitor preserves the scrape used before Phase 0", func(t *testing.T) {
+		path := filepath.Join(repoRoot, "observability", "monitor", "service_monitor_gateway_plugin.yaml")
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+
+		var monitor struct {
+			Spec struct {
+				Endpoints []struct {
+					Relabelings []struct {
+						TargetLabel string `json:"targetLabel"`
+					} `json:"relabelings"`
+				} `json:"endpoints"`
+			} `json:"spec"`
+		}
+		require.NoError(t, yaml.Unmarshal(data, &monitor))
+		require.NotEmpty(t, monitor.Spec.Endpoints)
+		for _, endpoint := range monitor.Spec.Endpoints {
+			for _, relabel := range endpoint.Relabelings {
+				require.NotEqual(t, "aibrix_phase0_scrape", relabel.TargetLabel,
+					"adding the priority label splits a continuous gateway counter during upgrades")
+			}
+		}
+	})
+
 	exported := exportedPhase0Metrics(t)
 	recordedRuleRe := regexp.MustCompile(`\baibrix:[a-z0-9_:]+\b`)
-	grafanaVarRe := regexp.MustCompile(`\$([a-zA-Z_][a-zA-Z0-9_]*)`)
+	grafanaVarRe := regexp.MustCompile(`\$\{?([a-zA-Z_][a-zA-Z0-9_]*)`)
 
 	// 1. Validate observability/monitor/prometheus_rules_phase0.yaml
 	rulesPath := filepath.Join(repoRoot, "observability", "monitor", "prometheus_rules_phase0.yaml")
@@ -287,6 +389,7 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 			assertMetricSelectorsValid(t, r.Record, r.Expr, exported)
 			assertReadyReplicasDedup(t, r.Record, r.Expr)
 			assertHistogramQuantilesKeepLe(t, r.Record, r.Expr)
+			assertHistogramBucketRuleKeepsLe(t, r.Record, r.Expr)
 
 			for _, ref := range recordedRuleRe.FindAllString(r.Expr, -1) {
 				_, ok := definedRules[ref]
@@ -329,7 +432,7 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 
 	seenIDs := make(map[int]struct{})
 	type cell struct{ x, y int }
-	timeseriesCount := 0
+	chartCount := 0
 	var validatePanels func(panels []grafanaPanel)
 	validatePanels = func(panels []grafanaPanel) {
 		occupied := make(map[cell]string)
@@ -360,7 +463,7 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 				}
 				continue
 			}
-			timeseriesCount++
+			chartCount++
 			require.NotNil(t, p.Datasource, "panel %q missing datasource", p.Title)
 			require.Equal(t, "${DS_PROMETHEUS}", p.Datasource.UID, "panel %q must use ${DS_PROMETHEUS}", p.Title)
 			require.NotEmpty(t, p.Targets, "panel %q has no PromQL targets", p.Title)
@@ -377,10 +480,11 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 				require.NotEmpty(t, strings.TrimSpace(tgt.Expr), "panel %q target %s has empty expr", p.Title, tgt.RefID)
 
 				ctx := p.Title + "/" + tgt.RefID
-				assertBalancedDelimiters(t, ctx, tgt.Expr)
-				assertMetricSelectorsValid(t, ctx, tgt.Expr, exported)
-				assertReadyReplicasDedup(t, ctx, tgt.Expr)
-				assertHistogramQuantilesKeepLe(t, ctx, tgt.Expr)
+				liveExpr := strings.ReplaceAll(tgt.Expr, "${history:raw}", "aibrix")
+				assertBalancedDelimiters(t, ctx, liveExpr)
+				assertMetricSelectorsValid(t, ctx, liveExpr, exported)
+				assertReadyReplicasDedup(t, ctx, liveExpr)
+				assertHistogramQuantilesKeepLe(t, ctx, liveExpr)
 				for _, vm := range grafanaVarRe.FindAllStringSubmatch(tgt.Expr, -1) {
 					_, ok := definedVars[vm[1]]
 					require.True(t, ok, "%s references undefined Grafana variable $%s", ctx, vm[1])
@@ -389,5 +493,5 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 		}
 	}
 	validatePanels(dash.Panels)
-	require.GreaterOrEqual(t, timeseriesCount, 20, "expected full Phase 0 core + extended panels")
+	require.GreaterOrEqual(t, chartCount, 20, "expected full Phase 0 core + extended panels")
 }
