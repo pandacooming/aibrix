@@ -280,12 +280,14 @@ type readyReplicasKey struct {
 	deploymentMode string
 }
 
-// readyReplicasCollector exports aibrix_gateway_ready_replicas at Prometheus
-// scrape time with zero request hot-path overhead. Each gateway replica emits
-// its own view; PromQL queries aggregate across M > 1 gateways with max by (...).
+// readyReplicasCollector exports each gateway's local view at scrape time.
+// Capacity across gateways is the union of eligible backends, keyed by pod.
 type readyReplicasCollector struct {
-	store *Store
-	desc  *prometheus.Desc
+	store          *Store
+	desc           *prometheus.Desc
+	backendDesc    *prometheus.Desc
+	backendGPUDesc *prometheus.Desc
+	reportingDesc  *prometheus.Desc
 }
 
 func newReadyReplicasCollector(store *Store) *readyReplicasCollector {
@@ -299,15 +301,45 @@ func newReadyReplicasCollector(store *Store) *readyReplicasCollector {
 			[]string{"model", "serving_config", "gpu_type", "engine", "deployment_mode"},
 			nil,
 		),
+		backendDesc: prometheus.NewDesc(
+			"aibrix_gateway_backend_ready",
+			"Whether this gateway sees a discovered HTTP-serving backend pod as ready and not quarantined (1 or 0).",
+			[]string{"model", "serving_config", "gpu_type", "engine", "deployment_mode", "backend_namespace", "backend_pod", "backend_uid"},
+			nil,
+		),
+		backendGPUDesc: prometheus.NewDesc(
+			"aibrix_gateway_backend_gpu_devices",
+			"Declared full NVIDIA GPU allocations of a single-pod backend on an inspected node without known sharing or MIG.",
+			[]string{"model", "serving_config", "gpu_type", "engine", "deployment_mode", "backend_namespace", "backend_pod", "backend_uid"},
+			nil,
+		),
+		reportingDesc: prometheus.NewDesc(
+			"aibrix_gateway_capacity_reporting",
+			"Whether the gateway publishes a per-backend readiness snapshot, including when no backends exist.",
+			nil,
+			nil,
+		),
 	}
 }
 
 func (c *readyReplicasCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.desc
+	ch <- c.backendDesc
+	ch <- c.backendGPUDesc
+	ch <- c.reportingDesc
 }
 
 func (c *readyReplicasCollector) Collect(ch chan<- prometheus.Metric) {
 	counts := make(map[readyReplicasKey]float64)
+	type backendReadiness struct {
+		key        readyReplicasKey
+		namespace  string
+		name       string
+		uid        string
+		value      float64
+		gpuDevices int64
+	}
+	var backends []backendReadiness
 
 	c.store.mu.RLock()
 	c.store.metaModels.Range(func(modelName string, meta *Model) bool {
@@ -328,19 +360,32 @@ func (c *readyReplicasCollector) Collect(ch chan<- prometheus.Metric) {
 				engine:         engine,
 				deploymentMode: PodReplicaDeploymentMode(pod),
 			}
-			if _, exists := counts[key]; !exists {
-				// Emit 0 while known pods are NotReady or quarantined so capacity
-				// dashboards drop cleanly to zero instead of holding stale samples.
-				counts[key] = 0
-			}
+			var value float64
 			if utils.FilterReadyPod(pod) && !c.store.isPodQuarantined(pod) {
-				counts[key]++
+				value = 1
 			}
+			// Keep the tuple present at zero while known pods are unavailable.
+			counts[key] += value
+			gpuDevices := c.store.physicalGPUCount(pod, key.gpuType)
+			backends = append(backends, backendReadiness{
+				key: key, namespace: pod.Namespace, name: pod.Name, uid: string(pod.UID), value: value,
+				gpuDevices: gpuDevices,
+			})
 		}
 		return true
 	})
 	c.store.mu.RUnlock()
 
+	ch <- prometheus.MustNewConstMetric(c.reportingDesc, prometheus.GaugeValue, 1)
+	for _, backend := range backends {
+		key := backend.key
+		ch <- prometheus.MustNewConstMetric(c.backendDesc, prometheus.GaugeValue, backend.value,
+			key.model, key.servingConfig, key.gpuType, key.engine, key.deploymentMode, backend.namespace, backend.name, backend.uid)
+		if backend.gpuDevices > 0 {
+			ch <- prometheus.MustNewConstMetric(c.backendGPUDesc, prometheus.GaugeValue, float64(backend.gpuDevices),
+				key.model, key.servingConfig, key.gpuType, key.engine, key.deploymentMode, backend.namespace, backend.name, backend.uid)
+		}
+	}
 	for key, count := range counts {
 		metric, err := prometheus.NewConstMetric(
 			c.desc,

@@ -18,6 +18,9 @@ To enable observability for your AIBrix deployment, we provide **Built-in Grafan
 4. **ModelClaim Runtime Dashboard**
     - Tracks ModelClaim desired/ready/activating lifecycle, warm-pool resident density, kvcached KV use/capacity, and HBM peak per co-resident model.
 
+5. **Phase 0 Performance Baseline Dashboard**
+    - Strategy-independent gateway performance telemetry (traffic demand vs. ready capacity, separate gateway vs. engine queue wait percentiles, TTFT/TPOT by provenance source, concurrency curves, unbiased prefix cache efficiency, and collector data quality). Requires ``AIBRIX_PERF_COLLECTOR_ENABLED=true``.
+
 Prerequisites
 -------------
 
@@ -62,6 +65,14 @@ To activate metric collection for each component:
 .. literalinclude:: ../../../observability/monitor/service_monitor_modelclaim_runtime.yaml
    :language: yaml
 
+5. **Phase 0 Performance Telemetry (opt-in)**
+   - Use a ``gateway-plugins`` image built from the same revision as the dashboard. AIBrix v0.8.0 predates the Phase 0 collector.
+   - Set ``AIBRIX_PERF_COLLECTOR_ENABLED=true`` on ``gateway-plugins`` and scrape its ``/metrics`` endpoint via ``service_monitor_gateway_plugin.yaml``. Optionally use server-side apply to install ``observability/monitor/prometheus_rules_phase0.yaml`` for multi-resolution ``1m``/``5m``/``1h``/``1d`` Prometheus recording rules.
+   - See the `Phase 0 dashboard and retention configuration <https://github.com/vllm-project/aibrix/blob/main/observability/grafana/README.md#phase-0-performance-baseline-dashboard>`_ for request-size distributions, GPU efficiency, split prefill/decode measurements, and historical retention examples.
+
+.. literalinclude:: ../../../observability/monitor/service_monitor_gateway_plugin.yaml
+   :language: yaml
+
 Model-serving signals (opt-in)
 ------------------------------
 
@@ -85,6 +96,7 @@ See ``observability/grafana/README.md`` for the ModelClaim metric contract and i
 - `AIBrix Envoy Gateway Dashboard <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Envoy_Gateway_Dashboard.json>`_
 - `AIBrix vLLM Engine Dashboard <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_vLLM_Engine_Dashboard.json>`_
 - `AIBrix ModelClaim Runtime Dashboard <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_ModelClaim_Runtime_Dashboard.json>`_
+- `AIBrix Phase 0 Performance Baseline Dashboard <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Phase0_Performance_Baseline_Dashboard.json>`_
 
 Production Monitoring
 ---------------------

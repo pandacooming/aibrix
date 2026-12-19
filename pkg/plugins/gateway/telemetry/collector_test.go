@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -204,7 +205,7 @@ func TestPerformanceCollector_PodTelemetryResolverLabelsAndMetrics(t *testing.T)
 
 	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsArrived.WithLabelValues("qwen-72b", "lora-finance")))
 	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
-		"qwen-72b", "lora-finance", "tp4-spec", "nvidia-h100-80gb-hbm3", "sglang", "disaggregated", "success",
+		"qwen-72b", "lora-finance", "tp4-spec", "nvidia-h100-80gb-hbm3", "sglang", "disaggregated", "success", routeStateRouted,
 	)))
 	require.Equal(t, 120.0, testutil.ToFloat64(pc.metrics.tokensTotal.WithLabelValues(
 		"qwen-72b", "lora-finance", "tp4-spec", "nvidia-h100-80gb-hbm3", "sglang", "disaggregated", "input",
@@ -375,19 +376,19 @@ func TestPerformanceCollector_MissingUsageEmbeddingsAndPDFailure(t *testing.T) {
 
 	require.Equal(t, 7.0, testutil.ToFloat64(pc.metrics.requestsArrived.WithLabelValues("llama-8b", "")))
 	require.Equal(t, 2.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
-		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "success",
+		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "success", routeStateUnrouted,
 	)))
 	require.Equal(t, 2.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
-		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "error",
+		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "error", routeStateUnrouted,
 	)))
 	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
-		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "rejected",
+		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "rejected", routeStateUnrouted,
 	)))
 	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
-		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "cancelled",
+		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "cancelled", routeStateUnrouted,
 	)))
 	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
-		"llama-8b", "", "unattributed", "unknown", "vllm", "disaggregated", "error",
+		"llama-8b", "", "unattributed", "unknown", "vllm", "disaggregated", "error", routeStateUnrouted,
 	)))
 	// Only the input token series (from /v1/embeddings) should exist; output must never be materialized.
 	require.Equal(t, 1, metricSeriesElements(t, reg, "aibrix_perf_tokens_total"))
@@ -499,7 +500,7 @@ func TestPerformanceCollector_ConcurrentRaceAndIdempotentClose(t *testing.T) {
 
 	require.Equal(t, 200.0, testutil.ToFloat64(pc.metrics.requestsArrived.WithLabelValues("llama-8b", "")))
 	require.Equal(t, 200.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
-		"llama-8b", "", "tp2-fp8", "unknown", "vllm", "aggregated", "success",
+		"llama-8b", "", "tp2-fp8", "unknown", "vllm", "aggregated", "success", routeStateRouted,
 	)))
 
 	pc.Close()
@@ -918,16 +919,16 @@ func TestPerformanceCollector_EngineNativeMetrics(t *testing.T) {
 		},
 	})
 
-	// Verify L5 decoupling (no lora_adapter on any new histogram) and 8 finite buckets each.
-	for _, metricName := range []string{
-		"aibrix_perf_ttft_ms",
-		"aibrix_perf_tpot_ms",
-		"aibrix_perf_engine_queue_wait_ms",
-		"aibrix_perf_prefill_ms",
-		"aibrix_perf_generation_ms",
+	// Verify L5 decoupling and the original finite bucket budget.
+	for metricName, buckets := range map[string]int{
+		"aibrix_perf_ttft_ms":              8,
+		"aibrix_perf_tpot_ms":              8,
+		"aibrix_perf_engine_queue_wait_ms": 8,
+		"aibrix_perf_prefill_ms":           8,
+		"aibrix_perf_generation_ms":        8,
 	} {
 		require.False(t, metricHasLabel(t, reg, metricName, "lora_adapter"), "%s must not include lora_adapter", metricName)
-		require.Equal(t, 8, histogramBucketCount(t, reg, metricName), "%s must have 8 finite buckets", metricName)
+		require.Equal(t, buckets, histogramBucketCount(t, reg, metricName), "%s has an unexpected bucket count", metricName)
 	}
 
 	// Verify exact sums/counts on m1 (req1 + req2):
@@ -1066,6 +1067,204 @@ func TestPerformanceCollector_EngineNativeMetrics(t *testing.T) {
 	})
 	require.Equal(t, 2.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m-ovf", "field": "cached_tokens", "source": "engine_usage", "status": "invalid"}))
 	require.Equal(t, 0.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-ovf", "token_type": "cached_input"}))
+}
+
+func TestPerformanceCollector_PairedTPOTAndNativeFieldCoverage(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	pc := NewPerformanceCollector(Config{Enabled: true, Registerer: reg, PairedValidationMode: true}, nil)
+	t.Cleanup(pc.Close)
+	model := "paired-model"
+	ctx := types.NewRoutingContext(context.Background(), "random", model, "hello", "paired", "")
+	t.Cleanup(ctx.Delete)
+	ctx.ReqPath = "/v1/chat/completions"
+	firstOutput := time.Now()
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx: ctx, Model: model, Status: CompletionSuccess,
+		Stream: true, Sampled: true, SampledSet: true, TrackLastOutput: true,
+		HasInputTokens: true, InputTokens: 0, HasOutputTokens: true, OutputTokens: 5,
+		FirstGeneratedOutputTime: firstOutput,
+		LastGeneratedOutputTime:  firstOutput.Add(60 * time.Millisecond),
+		EngineNative:             &EngineNativeMetrics{HasMeanITLMs: true, MeanITLMs: 10},
+	})
+	// A native-only TPOT and an engine payload with only queue timing are
+	// both valid completions, but neither contributes to paired validation.
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx: ctx, Model: model, Status: CompletionSuccess,
+		EngineNative: &EngineNativeMetrics{HasMeanITLMs: true, MeanITLMs: 100},
+	})
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx: ctx, Model: model, Status: CompletionSuccess,
+		EngineNative: &EngineNativeMetrics{HasQueueTimeMs: true, QueueTimeMs: 5},
+	})
+
+	require.InDelta(t, 15, counterValue(t, reg, "aibrix_perf_paired_tpot_ms_total", map[string]string{"model": model, "source": sourceGatewayObserved}), 1e-9)
+	require.Equal(t, 10.0, counterValue(t, reg, "aibrix_perf_paired_tpot_ms_total", map[string]string{"model": model, "source": sourceEngineNative}))
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	summaries := make(map[string]*dto.Summary)
+	usageHistograms := make(map[string]*dto.Histogram)
+	for _, family := range families {
+		switch family.GetName() {
+		case "aibrix_perf_paired_tpot_relative_error":
+			require.Len(t, family.Metric, 1)
+			summaries["pair"] = family.Metric[0].GetSummary()
+		case "aibrix_perf_request_usage_tokens":
+			for _, metric := range family.Metric {
+				for _, label := range metric.Label {
+					require.NotEqual(t, "lora_adapter", label.GetName())
+					if label.GetName() == "token_type" {
+						usageHistograms[label.GetValue()] = metric.GetHistogram()
+					}
+				}
+			}
+		}
+	}
+	require.Equal(t, uint64(1), summaries["pair"].GetSampleCount())
+	require.InDelta(t, 0.5, summaries["pair"].GetSampleSum(), 1e-9)
+	for key, want := range map[string]float64{"engine_metrics": 3, "engine_queue_wait": 1, "tpot": 2, "ttft": 0} {
+		require.Equal(t, want, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{
+			"model": model, "field": key, "source": sourceEngineNative, "status": "observed",
+		}))
+	}
+	require.Equal(t, uint64(1), usageHistograms["input"].GetSampleCount())
+	require.Equal(t, 0.0, usageHistograms["input"].GetSampleSum())
+	require.Equal(t, uint64(1), usageHistograms["input"].Bucket[0].GetCumulativeCount())
+	require.Equal(t, uint64(1), usageHistograms["output"].GetSampleCount())
+	require.Equal(t, 5.0, usageHistograms["output"].GetSampleSum())
+}
+
+func TestPerformanceCollector_RouteStateWithMissingServingConfig(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	pc := NewPerformanceCollector(Config{Enabled: true, Registerer: reg}, nil)
+	t.Cleanup(pc.Close)
+	const model = "route-state"
+	ctx := types.NewRoutingContext(context.Background(), "random", model, "hello", "route-state", "")
+	t.Cleanup(ctx.Delete)
+	ctx.ReqPath = "/v1/chat/completions"
+	ctx.SetTargetPod(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "standalone", Namespace: "inference"}})
+
+	pc.RecordCompletion(CompletionInput{RouterCtx: ctx, Model: model, Status: CompletionSuccess, OutputTokens: 5, HasOutputTokens: true})
+	unrouted := types.NewRoutingContext(context.Background(), "random", model, "hello", "unrouted", "")
+	defer unrouted.Delete()
+	unrouted.ReqPath = "/v1/chat/completions"
+	pc.RecordCompletion(CompletionInput{RouterCtx: unrouted, Model: model, Status: CompletionSuccess, OutputTokens: 7, HasOutputTokens: true})
+	pc.RecordCompletion(CompletionInput{Model: model, Status: CompletionRejected})
+
+	labels := map[string]string{"model": model, "serving_config": cache.TelemetryUnattributedServingConfig, "route_state": routeStateRouted}
+	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_requests_completed_total", labels))
+	labels["route_state"] = routeStateUnrouted
+	require.Equal(t, 2.0, counterValue(t, reg, "aibrix_perf_requests_completed_total", labels))
+	require.Equal(t, 12.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": model, "token_type": "output"}))
+	require.Equal(t, 5.0, counterValue(t, reg, "aibrix_perf_routed_output_tokens_total", map[string]string{"model": model}))
+}
+
+func TestNativeTPOTCoverageWithMultipleCandidates(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	pc := NewPerformanceCollector(Config{Enabled: true, Registerer: reg}, nil)
+	defer pc.Close()
+
+	model := "multi-candidate"
+	ctx := types.NewRoutingContext(context.Background(), "random", model, "hello", "native-coverage", "")
+	defer ctx.Delete()
+	ctx.ReqPath = "/v1/chat/completions"
+	ctx.MultiCandidate = true
+	for _, native := range []*EngineNativeMetrics{
+		{HasMeanITLMs: true, MeanITLMs: 10},
+		{HasGenerationTimeMs: true, GenerationTimeMs: 100},
+	} {
+		pc.RecordCompletion(CompletionInput{
+			RouterCtx: ctx, Model: model, Status: CompletionSuccess,
+			HasOutputTokens: true, OutputTokens: 8, EngineNative: native,
+		})
+	}
+	for status, want := range map[string]float64{"observed": 1, "missing": 1, "ineligible": 0} {
+		require.Equal(t, want, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{
+			"model": model, "field": "tpot", "source": sourceEngineNative, "status": status,
+		}))
+	}
+}
+
+func TestTailHistogramsShareOneScrapeSnapshot(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	metrics := newPerfMetrics(reg)
+	defer metrics.unregister()
+	h := metrics.gatewayE2EMs.WithLabelValues("model", "tp2", "H100", "vllm", "aggregated")
+	h.Observe(200000)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				h.Observe(400000)
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	for i := 0; i < 50; i++ {
+		families, err := reg.Gather()
+		require.NoError(t, err)
+		histograms := make(map[string]*dto.Histogram)
+		for _, family := range families {
+			if family.GetName() == "aibrix_perf_gateway_e2e_ms" || family.GetName() == "aibrix_perf_gateway_e2e_extended_ms" {
+				require.Len(t, family.Metric, 1)
+				histograms[family.GetName()] = family.Metric[0].GetHistogram()
+			}
+		}
+		base := histograms["aibrix_perf_gateway_e2e_ms"]
+		extended := histograms["aibrix_perf_gateway_e2e_extended_ms"]
+		require.NotNil(t, base)
+		require.NotNil(t, extended)
+		require.Equal(t, base.GetSampleCount(), extended.GetSampleCount())
+		require.Equal(t, base.GetSampleSum(), extended.GetSampleSum())
+		require.Equal(t, base.Bucket, extended.Bucket[:len(base.Bucket)])
+	}
+}
+
+func TestPerformanceCollector_InitializesDropCounters(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	pc := NewPerformanceCollector(Config{
+		Enabled: true, Registerer: reg, SinkPath: filepath.Join(t.TempDir(), "events.jsonl"),
+	}, nil)
+	t.Cleanup(pc.Close)
+	require.True(t, pc.HasSink())
+	require.Equal(t, 2, testutil.CollectAndCount(pc.metrics.droppedRecords))
+	pc.ownedSink.drop(dropReasonWriteError)
+	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_collector_dropped_records_total", map[string]string{"reason": dropReasonWriteError}))
+}
+
+func TestPerformanceCollector_LongRequestBuckets(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	pc := NewPerformanceCollector(Config{Enabled: true, Registerer: reg}, nil)
+	t.Cleanup(pc.Close)
+	ctx := types.NewRoutingContext(context.Background(), "random", "long", "hello", "long", "")
+	t.Cleanup(ctx.Delete)
+	ctx.ReqPath = "/v1/chat/completions"
+	ctx.RequestTime = time.Unix(1000, 0)
+	pc.now = func() time.Time { return ctx.RequestTime.Add(300 * time.Second) }
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx: ctx, Model: "long", Status: CompletionSuccess,
+		EngineNative: &EngineNativeMetrics{HasGenerationTimeMs: true, GenerationTimeMs: 300000},
+	})
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	tails := make(map[string]uint64)
+	for _, family := range families {
+		if family.GetName() != "aibrix_perf_gateway_e2e_extended_ms" && family.GetName() != "aibrix_perf_generation_extended_ms" {
+			continue
+		}
+		for _, bucket := range family.Metric[0].GetHistogram().GetBucket() {
+			if bucket.GetUpperBound() == 300000 {
+				tails[family.GetName()] = bucket.GetCumulativeCount()
+			}
+		}
+	}
+	require.Equal(t, map[string]uint64{"aibrix_perf_gateway_e2e_extended_ms": 1, "aibrix_perf_generation_extended_ms": 1}, tails)
+	require.Equal(t, 8, histogramBucketCount(t, reg, "aibrix_perf_gateway_e2e_ms"))
+	require.Equal(t, 8, histogramBucketCount(t, reg, "aibrix_perf_generation_ms"))
 }
 
 func histogramCountForLabels(t *testing.T, reg *prometheus.Registry, metricName string, wantLabels map[string]string) uint64 {

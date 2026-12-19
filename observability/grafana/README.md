@@ -12,6 +12,7 @@ metrics (typically via `kube-prometheus-stack` and the ServiceMonitors under
 | `AIBrix_Envoy_Gateway_Dashboard.json` | Envoy Gateway proxy traffic |
 | `AIBrix_vLLM_Engine_Dashboard.json` | vLLM engine latency and throughput |
 | `AIBrix_ModelClaim_Runtime_Dashboard.json` | ModelClaim lifecycle + warm-pool KV / HBM density |
+| `AIBrix_Phase0_Performance_Baseline_Dashboard.json` | Strategy-independent Phase 0 performance telemetry (traffic vs. capacity, gateway vs. engine queue wait, TTFT/TPOT by source, concurrency curves, cache efficiency, data quality) |
 
 Official import URLs are also listed in
 [Observability](../../docs/source/production/observability.rst).
@@ -299,3 +300,295 @@ warm-pool Deployments in the selected namespace(s).
 Operational labels use bounded values; detailed errors and identifiers remain
 in logs and Kubernetes Events. No-ready duration is zero while an engine is
 ready, and KV-limit gauges disappear when their model is removed.
+
+## Phase 0 Performance Baseline Dashboard
+
+`AIBrix_Phase0_Performance_Baseline_Dashboard.json` visualizes the opt-in,
+strategy-independent Phase 0 performance collector (RFC #3751) and
+scrape-time backend capacity.
+
+### Enablement
+
+1. Build or use a `gateway-plugins` image from the same revision as the
+   dashboard. The v0.8.0 release predates the collector introduced through
+   [#3903](https://github.com/vllm-project/aibrix/pull/3903). Enable the collector
+   (`AIBRIX_PERF_COLLECTOR_ENABLED=true`; see
+   [`pkg/plugins/gateway/ENV_VARS.md`](../../pkg/plugins/gateway/ENV_VARS.md)
+   for `AIBRIX_PERF_COLLECTOR_SAMPLE_RATE`, `AIBRIX_PERF_COLLECTOR_PAIRED_VALIDATION`,
+   and `AIBRIX_PERF_COLLECTOR_SINK_PATH`).
+2. Scrape `gateway-plugins` `/metrics` with
+   [`service_monitor_gateway_plugin.yaml`](../monitor/service_monitor_gateway_plugin.yaml).
+   For Helm releases, follow the Service label and namespace settings in
+   [Query Gateway Pod Outstanding Requests](#query-gateway-pod-outstanding-requests).
+   Ensure the Prometheus instance discovers the ServiceMonitor and its
+   Service's named metrics port.
+3. Optionally apply the multi-resolution `1m`/`5m`/`1h`/`1d` recording rules
+   for fast long-horizon queries and Thanos/Mimir retention:
+
+```bash
+kubectl apply -f observability/monitor/service_monitor_gateway_plugin.yaml
+kubectl apply --server-side -f observability/monitor/prometheus_rules_phase0.yaml
+```
+
+The generated PrometheusRule exceeds the size limit of the
+client-side last-applied annotation. Server-side apply avoids storing
+the full rule document in that annotation.
+
+**Telemetry → Auto** checks recording-rule and raw scrape coverage for each
+observation cohort. It uses a rollup that covers all known Prometheus
+installations, or the raw target union when it has wider coverage. If neither
+contains all known installations, the cohort remains absent until a complete
+view is available. **Recording rules** skips raw gateway
+queries for the historical charts with recording rules. Choose this mode
+for long time ranges when the necessary rollups have been retained.
+The dashboard's Prometheus expressions include raw fallback and source coverage
+checks. Configure the Grafana Prometheus datasource to use HTTP POST for query
+requests. Keep the `aibrix:perf_*` rates, buckets, source coverage and scheduler-state
+rollups, together with the capacity, GPU and reporting rollups at the chosen
+resolution. The per-target canonical gateway and engine counters
+are short-lived inputs to the recording rules and need not be retained in
+the long-term store.
+The route-aware completion rules take precedence over compatibility
+rollups from the same recording installation. Disjoint legacy installations
+remain additive. Clusterless rollups remain visible for cohorts without
+overlapping cluster-labeled data. Model and serving selectors also discover
+retained capacity and P/D-only models after their raw scrapes expire.
+Keep the `*_bucket:rate*` rules to merge histograms across
+series before computing percentiles. The recorded windows are `1m`, `5m`,
+`1h`, and `1d`. The `15m` and `6h` live windows use raw gateway data.
+Optional native engine and DCGM charts use their own scrapes and can use the
+role and GPU rollups when available. The legacy P/D chart uses its own
+scrape. The daily traffic panel plots hourly offered traffic with the rolling
+24-hour peak and off-peak rates. The weekly
+heatmap aligns 24 UTC hours across the selected interval and its six
+preceding day offsets. The final hour is the hour containing the dashboard's
+selected end. Blank cells indicate missing traffic data.
+
+### Historical retention
+
+The following configurable starting points follow RFC #3751's Phase 0
+workload characterization proposal.
+
+| Rollup window | Suggested retention |
+| --- | --- |
+| 1 minute | 7 days |
+| 5 minutes | 30 days |
+| 1 hour | 90 days |
+| 1 day | 365 days |
+
+Prometheus local retention applies to its whole TSDB. Give the rule
+evaluator enough raw and canonical history for the longest window (for
+example, two days). To store different resolutions for different periods in
+Grafana Mimir, merge the
+[`remote-write.example.yaml`](../phase0/remote-write.example.yaml) entries
+into Prometheus and use the corresponding
+[`mimir-runtime.example.yaml`](../phase0/mimir-runtime.example.yaml)
+tenant retention overrides. Configure the actual endpoint, authentication,
+tenant routing and runtime configuration path for the installation. The
+example's optional raw tenant retains eight days for raw fallback and the
+weekly grid. Each window's metrics are routed to exactly one retention tenant.
+
+Enable [Mimir tenant federation](https://grafana.com/docs/mimir/latest/manage/secure/authentication-and-authorization/)
+and configure the dashboard's Prometheus datasource to query the authorized
+tenants `phase0-raw|phase0-1m|phase0-5m|phase0-1h|phase0-1d` through the
+authenticated query endpoint. Keep the deployment's HA group identity
+separate from the retention tenant and the Kubernetes `cluster`.
+If Mimir's HA tracker is enabled, configure its HA labels to match the
+Prometheus installation and replica labels, for example in the Mimir
+configuration:
+
+```yaml
+distributor:
+  ha_tracker:
+    enable_ha_tracker: true
+limits:
+  accept_ha_samples: true
+  ha_cluster_label: prometheus
+  ha_replica_label: prometheus_replica
+```
+
+Use the actual replica label (`prometheus_replica` or `__replica__`) consistently
+for each installation. The example runtime retention overrides can also be
+used with Mimir HA deduplication disabled and the dashboard's query-time
+deduplication. See the [Mimir HA deduplication configuration guide](https://grafana.com/docs/mimir/latest/configure/configure-high-availability-deduplication/).
+Operators can run the dashboard against a single Prometheus when different
+per-resolution retention periods are unnecessary.
+
+The generated artifacts use the query sources in `observability/phase0`.
+From the repository root, regenerate them with
+`python3 observability/phase0/phase0_queries.py` and
+`python3 observability/phase0/dashboard.py`. Both accept `--check` to
+verify the published files against their sources.
+
+From the repository root, run `python3 test/observability/phase0_promql.py`
+with `promtool` on PATH to check the recording rules and dashboard queries
+against raw and recorded Prometheus fixtures.
+
+### Aggregation and Label Notes
+
+- **Scrape identity.** Keep a distinct, stable `cluster` label on each
+  cluster's series in a shared datasource. Preserve the optional RFC
+  `region` and `vdc` labels consistently on raw and archived series.
+  The dashboard groups and filters by all three geography labels.
+  Counters use one scrape stream per `(cluster, region, vdc, instance)` when
+  it covers the window. Streams with actual samples near both window
+  boundaries take precedence over partial streams. The freshness tolerance is
+  60 seconds, including for remote writers that stop without stale markers. Among those
+  streams, the queries prefer the supplied ServiceMonitor's existing
+  `service` label (`aibrix-gateway-plugins` or `gateway-plugins`) with
+  `endpoint="metrics"`, or an existing
+  `aibrix_phase0_scrape="primary"` tag. The supplied manifest preserves its
+  target labels across the upgrade. Keep `instance` stable across discovery
+  jobs and keep their `job`, `service`, or `endpoint` labels distinct.
+  When no eligible stream covers the entire window, the rules can stitch
+  the gateway's canonical cumulative counter across scrape handoffs. The
+  canonical rules sample at 15 seconds; the raw dashboard fallback resamples
+  at 15 seconds for short windows and one minute for longer windows.
+  Historical windows can still use data after a gateway has stopped.
+- **Prometheus HA.** The queries elect one raw scrape per target when replicas
+  are exposed with `prometheus_replica` or `__replica__`. The dashboard deduplicates
+  replicas within the `prometheus` installation identity and combines additive
+  rollups from installations with disjoint targets. Preserve that identity on
+  the raw and archived series from each installation. Recordings with an empty
+  `prometheus` label represent a cluster-wide evaluator that sees all targets
+  and take precedence for overlapping cohorts when their source coverage is
+  complete. New rollups retain per-window `observed_prometheus` scope markers
+  so a partial central evaluator can fall back to complete named archives.
+  Older central archives use the cluster-wide meaning of their empty installation
+  label. Each scope marker carries complete/incomplete evidence for its own
+  recording replica and observation tuple. When reducing labels, any explicit
+  incomplete marker keeps the source incomplete. The dashboard checks the actual
+  sample timestamps with a 60-second tolerance for 30-second rule groups and a
+  six-minute tolerance for the five-minute rule groups. Evaluate cluster-wide
+  rollups after target deduplication when separate installations have overlapping
+  target sets.
+  Ratios select a source with the required operands for each cohort. A
+  complete numerator and denominator on an HA replica take precedence over
+  a denominator-only replica before zero-filling optional observations. Histogram
+  queries require `+Inf` and all observed bucket boundaries from one replica
+  per recording installation before combining installations. Among eligible
+  replicas, selection uses the freshest capacity marker, or the retained
+  capacity or arrival rollup for older data. Use datasource HA deduplication for custom replica labels,
+  archives without any of these rollups, or continuity across gaps in
+  replica coverage.
+- **Replica capacity.** The dashboard counts the union of eligible backends
+  from `aibrix_gateway_backend_ready`, keyed by geography, backend namespace,
+  backend pod, UID and model. The query chooses one serving tuple per Pod
+  using the most complete labels, and computes readiness across all
+  observers of that Pod. For duplicate scrapes of a gateway, the latest
+  capacity-reporting snapshot establishes the current backend set and device
+  allocations, including when a pool has disappeared or its device allocation
+  is unavailable. A live empty snapshot across all known origins supersedes
+  historical capacity. With older gateways,
+  their largest reported count is compared with the upgraded gateways'
+  union per serving pool. The larger value is a capacity lower bound
+  during the rollout. Across distinct Prometheus installations, the raw
+  Pod union must cover the known capacity installations. When raw coverage
+  is incomplete, a compatible recording can supply capacity. Recorded
+  capacity can use a cluster-wide evaluator or one compatible installation.
+  Capacity rules retain the named raw installations observed by the
+  evaluator per serving pool to detect partial cluster-wide evaluations
+  after the raw data expires. Per-rate-window capacity and device utilization
+  require reporter coverage throughout the window. Auto uses compatible
+  archived averages when raw reporter coverage is partial. Independent
+  per-installation capacity counts provide a lower bound when Pod identity
+  overlap is unknown.
+- **GPU efficiency.** `aibrix_gateway_backend_gpu_devices` reports declared
+  full NVIDIA allocations for single-pod HTTP-serving replicas on inspected
+  nodes with conventional exclusive GPU resources. Ready GPU capacity uses the
+  deduplicated backend identities. Sharing/MIG indicators (including device
+  replicas, shared SKU names and single MIG strategy), mixed partition
+  allocations, Ray and StormService distributed leaders and UUIDs mapped to
+  multiple pods make physical GPU attribution unavailable. When the Node GET
+  cache is loading, expired or denied, GPU efficiency is omitted until
+  allocation information is available. A positive observation
+  from a legacy gateway without per-Pod identities also makes the pool's
+  GPU allocation incomplete. Auto uses the raw physical backend union when
+  it covers the known traffic and capacity installations for the pool. A
+  complete archived capacity can cover a narrower raw view when the observed
+  raw allocations are known. For recorded-only efficiency, use a cluster-wide capacity
+  recording or a single recording group covering the matching traffic.
+  Independently aggregated capacity counts cannot reveal which backends
+  overlapped, so ambiguous denominators stay absent. Output tokens and
+  successful routed completions use the average ready allocated GPU count
+  over the selected rate window. `aibrix_perf_routed_output_tokens_total`
+  tracks successful output usage with a target Pod and provides the
+  attributable numerator for pools with unknown serving labels. Legacy
+  usage counters contribute to GPU efficiency when their serving metadata
+  establishes attribution. Ambiguous mixed-version output coverage is omitted.
+  P/D Gateway completions and output tokens use decode capacity, while
+  engine prefill token throughput and verified successful prefill completions
+  use prefill capacity.
+- **P/D capacity.** The capacity panel shows prefill, decode and encode
+  separately. Routed P/D completions carry the decode pod's serving labels,
+  so the load ratio uses the decode pool. Aggregated completions use their
+  aggregated pool. Both divide by the average capacity over the request rate
+  window. The average counts an interval as zero when a gateway is reporting
+  and the pool is absent. The P/D prefill chart sums all backend and adapter
+  counters on the selected Gateway scrape. The role breakdown joins vLLM
+  `prompt_tokens_total`, `generation_tokens_total`, and
+  `request_queue_time_seconds_bucket`, or SGLang `realtime_tokens_total`
+  and `queue_time_seconds_bucket`, to the observed backend's Kubernetes
+  namespace, pod and model. SGLang tokenizer token counters provide a
+  per-pod fallback when scheduler counters are unavailable. Independent DP
+  ranks contribute once, with streaming and token-mode partitions preserved.
+  Prefill throughput is prompt tokens/s, including cached prompt tokens.
+  Prefill QPS/GPU uses vLLM successful terminal reasons `stop` and
+  `length`. SGLang's processed-request counter contains other terminal outcomes,
+  so its prefill success rate remains unavailable.
+  The canonical engine counters retain the Pod UID, role and serving labels
+  across Pod replacement. The ready P:D replica ratio divides the selected
+  prefill fleet by the decode fleet at model and engine scope.
+  Engine fields without a supporting scrape remain absent.
+- **Request and usage scope.** Offered traffic and terminal outcomes are
+  comparable at model and cluster scope. Outcomes without a final target
+  use model and cluster scope, including P/D prefill failures before decode
+  target assignment. Legacy requests with unknown routing appear separately.
+  Legacy successful requests with unknown configuration can
+  contribute to load when they match a ready pool. Mean input and output
+  lengths use the sum and count from the
+  same usage observations. Input and output size buckets are grouped without
+  LoRA adapter labels and support mergeable P50/P90/P95/P99 distributions.
+  Means and observation-count rollups use the matching sums and counts;
+  bucket-derived extrema are approximate and exact extrema require the
+  underlying request observations. Prefix
+  hit ratio uses input tokens with cache reporting. Coverage shows zero for
+  observed eligible traffic without the field and leaves idle intervals empty.
+  Direct engine-native mean ITL is eligible for multi-candidate requests;
+  generation-duration fallback requires a single candidate. A known output
+  length of zero or one has no inter-token interval.
+- **Latency measurements.** Engine-native TTFT starts at engine scheduling.
+  Gateway-observed TTFT starts at dispatch and includes intervening queue and
+  transport time. Gateway-observed TPOT can be biased low by multi-token SSE
+  chunks or proxy coalescing. With paired validation enabled, the ratio and
+  MAPE use requests with both TPOT observations and a positive native value.
+  The base and extended E2E and generation histograms use separate names
+  and share one observation snapshot per scrape. Per-target coherence checks
+  protect mixed-version high bucket aggregation. Each stored bucket family
+  has one schema. The per-pool charts use higher bounds when the legacy-only
+  observations all fit in the shared 150-second bucket and modern data is
+  coherent. Mixed pools with unresolved overflow use the common bounds.
+- **Optional engine and GPU scrapes.** Scrape the engine `/metrics`
+  endpoint, for example with
+  [`service_monitor_vllm.yaml`](../monitor/service_monitor_vllm.yaml).
+  Adapt the monitor's namespace, Service selector and named port to the
+  deployment. Enable SGLang's `--enable-metrics` for its native signals.
+  The vLLM engine baseline displays request TPOT and per-token ITL from separate
+  histograms, converting seconds to milliseconds. The measured concurrency
+  curve joins the engine to its serving pool and groups one-minute output
+  token rates only when the running-request bucket stays stable over that
+  minute. Data-parallel ranks contribute once per replica. The curve retains
+  rate sums and replica-observation counts at each configured resolution.
+  Engine-only vLLM scrapes without pod identity can appear under unknown
+  serving labels when serving filters are All. The Gateway in-flight
+  estimate has its own chart. Running and waiting request charts retain
+  window averages; KV usage retains sums and observation counts, with SGLang
+  DP pools weighted by their available token capacity within each replica.
+  DCGM Exporter 4.9+ provides `DCGM_FI_DEV_GPU_UTIL_RATIO` and
+  `DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO`. Older device percentages use
+  `DCGM_FI_DEV_GPU_UTIL` divided by 100 and older profiling ratios use
+  `DCGM_FI_PROF_GR_ENGINE_ACTIVE`. Physical-device charts select valid
+  device values before profiling fallbacks, with valid ratios in [0,1].
+  The serving pool utilization chart requires DCGM `namespace`, `pod` and
+  `UUID` labels and exclusive ready GPU attribution. Shared/per-process
+  ratios exceeding one and incomplete physical-device mappings are omitted.

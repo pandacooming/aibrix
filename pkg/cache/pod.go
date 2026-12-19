@@ -18,6 +18,8 @@ package cache
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -302,8 +304,60 @@ func (c *Store) prefetchNodeGPUType(nodeName string) {
 }
 
 type nodeGPUEntry struct {
-	gpuType   string
-	expiresAt time.Time
+	gpuType      string
+	nonExclusive bool
+	inspected    bool
+	expiresAt    time.Time
+}
+
+// GPU allocation slots are not necessarily physical GPUs. GFD and GPU
+// Operator label time-slicing, MPS and MIG on the node, even when the
+// scheduler still exposes the ordinary nvidia.com/gpu resource.
+func nonExclusiveGPU(labels map[string]string) bool {
+	product := strings.ToLower(labels["nvidia.com/gpu.product"])
+	replicas, _ := strconv.Atoi(labels["nvidia.com/gpu.replicas"])
+	sharing := strings.ToLower(labels["nvidia.com/gpu.sharing-strategy"])
+	return strings.Contains(product, "-shared") || strings.Contains(product, "-mig") ||
+		replicas > 1 || (sharing != "" && sharing != "none") ||
+		strings.EqualFold(labels["nvidia.com/mig.strategy"], "single")
+}
+
+func (c *Store) physicalGPUCount(pod *v1.Pod, gpuType string) int64 {
+	// Only the HTTP leader of distributed replicas is in the gateway cache.
+	if _, distributed := pod.Labels[podGroupIndex]; distributed {
+		return 0
+	}
+	if pod.Labels[nodeType] != "" {
+		return 0
+	}
+	for _, owner := range pod.OwnerReferences {
+		if owner.Kind == "RayCluster" {
+			return 0
+		}
+	}
+	if strings.Contains(gpuType, "-shared") || strings.Contains(gpuType, "-mig") ||
+		nonExclusiveGPU(pod.Spec.NodeSelector) {
+		return 0
+	}
+	// A workload may request partitioned and full devices together with
+	// mixed MIG strategy or renamed shared resources.
+	for _, container := range pod.Spec.Containers {
+		for _, resources := range []v1.ResourceList{container.Resources.Requests, container.Resources.Limits} {
+			for name, quantity := range resources {
+				if quantity.Sign() > 0 && (strings.HasPrefix(string(name), "nvidia.com/mig-") || name == "nvidia.com/gpu.shared") {
+					return 0
+				}
+			}
+		}
+	}
+	if pod.Spec.NodeName == "" || c.nodeGPUTypes == nil {
+		return 0
+	}
+	entry := c.nodeGPUTypes.lookup(pod.Spec.NodeName)
+	if !entry.inspected || entry.nonExclusive || !c.nodeGPUTypes.now().Before(entry.expiresAt) {
+		return 0
+	}
+	return utils.ModelClaimPodGPUCount(&pod.Spec)
 }
 
 // nodeGPUTypeResolver lazily fetches and caches standard GPU SKU labels from
@@ -340,8 +394,12 @@ func newNodeGPUTypeResolver(client kubernetes.Interface, stopCh <-chan struct{})
 // Lookup returns the cached GPU type for nodeName if known and triggers an
 // asynchronous refresh when uncached or expired. Never blocks on network I/O.
 func (r *nodeGPUTypeResolver) Lookup(nodeName string) string {
+	return r.lookup(nodeName).gpuType
+}
+
+func (r *nodeGPUTypeResolver) lookup(nodeName string) nodeGPUEntry {
 	if r == nil || nodeName == "" {
-		return ""
+		return nodeGPUEntry{}
 	}
 	now := r.now()
 	r.mu.RLock()
@@ -351,7 +409,7 @@ func (r *nodeGPUTypeResolver) Lookup(nodeName string) string {
 	if !found || !now.Before(entry.expiresAt) {
 		r.Prefetch(nodeName)
 	}
-	return entry.gpuType
+	return entry
 }
 
 // Prefetch schedules a non-blocking Nodes().Get(nodeName) if the node is not
@@ -431,10 +489,9 @@ func (r *nodeGPUTypeResolver) fetch(nodeName string) {
 		klog.V(4).InfoS("Failed to fetch Node for GPU SKU lookup", "node", nodeName, "err", err)
 		r.mu.Lock()
 		prev := r.entries[nodeName]
-		r.entries[nodeName] = nodeGPUEntry{
-			gpuType:   prev.gpuType,
-			expiresAt: r.now().Add(nodeGPUTypeErrorBackoff),
-		}
+		prev.inspected = false
+		prev.expiresAt = r.now().Add(nodeGPUTypeErrorBackoff)
+		r.entries[nodeName] = prev
 		r.mu.Unlock()
 		return
 	}
@@ -442,8 +499,10 @@ func (r *nodeGPUTypeResolver) fetch(nodeName string) {
 	gpuType := utils.GPUTypeFromNode(node)
 	r.mu.Lock()
 	r.entries[nodeName] = nodeGPUEntry{
-		gpuType:   gpuType,
-		expiresAt: r.now().Add(nodeGPUTypeCacheTTL),
+		gpuType:      gpuType,
+		nonExclusive: nonExclusiveGPU(node.Labels),
+		inspected:    true,
+		expiresAt:    r.now().Add(nodeGPUTypeCacheTTL),
 	}
 	r.mu.Unlock()
 }

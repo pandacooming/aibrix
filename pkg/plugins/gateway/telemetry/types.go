@@ -307,6 +307,8 @@ type perfObservation struct {
 	MultiCandidate   bool
 	MergedChunk      bool
 
+	DisaggregatedPrefill bool
+
 	InputTokens         OptionalInt64
 	OutputTokens        OptionalInt64
 	CachedTokens        OptionalInt64

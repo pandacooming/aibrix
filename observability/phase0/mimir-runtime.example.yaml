@@ -1,0 +1,13 @@
+# Example Grafana Mimir runtime configuration for Phase 0 history.
+# Resolution-specific metric names are routed by remote-write.example.yaml.
+overrides:
+  phase0-raw:
+    compactor_blocks_retention_period: 8d
+  phase0-1m:
+    compactor_blocks_retention_period: 7d
+  phase0-5m:
+    compactor_blocks_retention_period: 30d
+  phase0-1h:
+    compactor_blocks_retention_period: 90d
+  phase0-1d:
+    compactor_blocks_retention_period: 365d

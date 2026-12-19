@@ -1,0 +1,49 @@
+# Merge the remote_write entries into the Prometheus configuration that
+# evaluates prometheus_rules_phase0.yaml. Replace the example write endpoint
+# and use the authentication and tenant mapping for the deployment.
+global:
+  scrape_interval: 15s
+
+scrape_configs: []
+
+remote_write:
+  - name: phase0-raw
+    url: https://mimir.example.internal/api/v1/push
+    headers:
+      X-Scope-OrgID: phase0-raw
+    write_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'aibrix_perf_.*|aibrix_gateway_.*|vllm:.*|sglang:.*|DCGM_.*|gateway_prefill_time_bucket_total|aibrix:gateway_(ready_replicas:max|ready_replicas_total:max|ready_gpu_devices:sum|capacity_reporting:present|capacity_source:present|gpu_utilization:sum|gpu_utilization:count)'
+        action: keep
+  - name: phase0-1m
+    url: https://mimir.example.internal/api/v1/push
+    headers:
+      X-Scope-OrgID: phase0-1m
+    write_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'aibrix:(perf_.*|gateway_(ready_|capacity_reporting|capacity_source|gpu_utilization).*)1m'
+        action: keep
+  - name: phase0-5m
+    url: https://mimir.example.internal/api/v1/push
+    headers:
+      X-Scope-OrgID: phase0-5m
+    write_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'aibrix:(perf_.*|gateway_(ready_|capacity_reporting|capacity_source|gpu_utilization).*)5m'
+        action: keep
+  - name: phase0-1h
+    url: https://mimir.example.internal/api/v1/push
+    headers:
+      X-Scope-OrgID: phase0-1h
+    write_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'aibrix:(perf_.*|gateway_(ready_|capacity_reporting|capacity_source|gpu_utilization).*)1h'
+        action: keep
+  - name: phase0-1d
+    url: https://mimir.example.internal/api/v1/push
+    headers:
+      X-Scope-OrgID: phase0-1d
+    write_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'aibrix:(perf_.*|gateway_(ready_|capacity_reporting|capacity_source|gpu_utilization).*)1d'
+        action: keep
